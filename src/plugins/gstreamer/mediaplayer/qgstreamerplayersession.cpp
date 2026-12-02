@@ -582,8 +582,13 @@ gboolean QGstreamerPlayerSession::handleVideoResolutionTagProbe(
 {
     QGstreamerPlayerSession *session = reinterpret_cast<QGstreamerPlayerSession *>(user_data);
 #if GST_CHECK_VERSION(1,0,0)
-    GstEvent *event = gst_pad_probe_info_get_event(info);
-    GstBuffer *buffer = gst_pad_probe_info_get_buffer(info);
+    // The probe is installed for both downstream events and buffers: only ask
+    // for the data type that was actually delivered, otherwise GStreamer logs a
+    // critical assertion for every video buffer.
+    GstEvent *event = (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM)
+            ? gst_pad_probe_info_get_event(info) : 0;
+    GstBuffer *buffer = (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)
+            ? gst_pad_probe_info_get_buffer(info) : 0;
 #else
     GstBuffer *buffer = 0;
 #endif

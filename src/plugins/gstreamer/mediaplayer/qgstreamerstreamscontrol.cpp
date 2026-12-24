@@ -38,6 +38,7 @@ QGstreamerStreamsControl::QGstreamerStreamsControl(QGstreamerPlayerSession *sess
     :QMediaStreamsControl(parent), m_session(session)
 {
     connect(m_session, SIGNAL(streamsChanged()), SIGNAL(streamsChanged()));
+    connect(m_session, SIGNAL(activeStreamsChanged()), SIGNAL(activeStreamsChanged()));
 }
 
 QGstreamerStreamsControl::~QGstreamerStreamsControl()

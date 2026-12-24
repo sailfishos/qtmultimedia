@@ -127,6 +127,8 @@ QGstreamerPlayerSession::QGstreamerPlayerSession(QObject *parent)
      m_appSrc(0),
 #endif
      m_streamCollection(0),
+     m_streamSelectionPending(false),
+     m_subtitlesHidden(false),
      m_videoProbe(0),
      m_audioProbe(0),
      m_volume(100),
@@ -365,6 +367,7 @@ void QGstreamerPlayerSession::loadFromStream(const QNetworkRequest &request, QIO
         if (m_streamCollection) {
             gst_object_unref(m_streamCollection);
             m_streamCollection = 0;
+            resetStreamSelection();
         }
 
         if (!m_streamTypes.isEmpty()) {
@@ -403,6 +406,7 @@ void QGstreamerPlayerSession::loadFromUri(const QNetworkRequest &request)
         if (m_streamCollection) {
             gst_object_unref(m_streamCollection);
             m_streamCollection = 0;
+            resetStreamSelection();
         }
 
         if (!m_streamTypes.isEmpty()) {
@@ -490,6 +494,19 @@ QMediaTimeRange QGstreamerPlayerSession::availablePlaybackRanges() const
 
 int QGstreamerPlayerSession::activeStream(QMediaStreamsControl::StreamType streamType) const
 {
+#if GST_CHECK_VERSION(1,0,0)
+    if (m_streamCollection) {
+        // playbin3 has no current-* properties, the selection comes from its messages
+        if (streamType == QMediaStreamsControl::SubPictureStream && m_subtitlesHidden)
+            return -1;
+        for (int i = 0; i < m_streamIds.count(); ++i) {
+            if (m_streamTypes.at(i) == streamType && m_selectedStreamIds.contains(m_streamIds.at(i)))
+                return i;
+        }
+        return -1;
+    }
+#endif
+
     int streamNumber = -1;
     if (m_playbin) {
         switch (streamType) {
@@ -519,6 +536,21 @@ void QGstreamerPlayerSession::setActiveStream(QMediaStreamsControl::StreamType s
     qDebug() << Q_FUNC_INFO << streamType << streamNumber;
 #endif
 
+#if GST_CHECK_VERSION(1,0,0)
+    if (m_streamCollection) {
+        if (streamType == QMediaStreamsControl::SubPictureStream) {
+            // Playback stalls when a text stream is selected again after having none,
+            // so no subtitles means hidden subtitles
+            setSubtitlesHidden(streamNumber < 0);
+        }
+        if (streamNumber < 0)
+            return; // sound and picture keep their stream
+        m_requestedStreamIds[streamType] = m_streamIds.value(streamNumber);
+        selectRequestedStreams();
+        return;
+    }
+#endif
+
     if (streamNumber >= 0)
         streamNumber -= m_playbin2StreamOffset.value(streamType,0);
 
@@ -538,6 +570,76 @@ void QGstreamerPlayerSession::setActiveStream(QMediaStreamsControl::StreamType s
         }
     }
 }
+
+#if GST_CHECK_VERSION(1,0,0)
+void QGstreamerPlayerSession::selectRequestedStreams()
+{
+    // One selection at a time: playbin3 can stall when it gets several of them in a row.
+    // What is requested in the meantime is sent once it has posted STREAMS_SELECTED.
+    if (!m_playbin || m_streamSelectionPending || m_requestedStreamIds.isEmpty() || m_selectedStreamIds.isEmpty())
+        return;
+
+    // The event replaces the whole selection, so it also has to name the streams that stay
+    QList<QByteArray> streamIds;
+    for (int i = 0; i < m_streamIds.count(); ++i) {
+        const QByteArray id = m_streamIds.at(i);
+        const QMediaStreamsControl::StreamType type = m_streamTypes.at(i);
+        if (m_requestedStreamIds.contains(type) ? m_requestedStreamIds.value(type) == id
+                                                : m_selectedStreamIds.contains(id)) {
+            streamIds.append(id);
+        }
+    }
+    m_requestedStreamIds.clear();
+
+    if (streamIds.isEmpty() || streamIds.toSet() == m_selectedStreamIds)
+        return;
+
+    GList *list = 0;
+    foreach (const QByteArray &id, streamIds)
+        list = g_list_append(list, const_cast<char *>(id.constData()));
+    m_streamSelectionPending = gst_element_send_event(m_playbin, gst_event_new_select_streams(list));
+    g_list_free(list);
+}
+
+void QGstreamerPlayerSession::setSubtitlesHidden(bool hidden)
+{
+    if (m_subtitlesHidden == hidden)
+        return;
+
+    m_subtitlesHidden = hidden;
+    updateSubtitleOverlays();
+    emit activeStreamsChanged();
+}
+
+void QGstreamerPlayerSession::updateSubtitleOverlays()
+{
+    if (!GST_IS_BIN(m_playbin))
+        return;
+
+    auto update = [](const GValue *item, gpointer hidden) {
+        GObject *element = G_OBJECT(g_value_get_object(item));
+        if (strstr(G_OBJECT_TYPE_NAME(element), "Overlay")
+                && g_object_class_find_property(G_OBJECT_GET_CLASS(element), "silent")) {
+            g_object_set(element, "silent", *static_cast<gboolean *>(hidden), NULL);
+        }
+    };
+
+    gboolean hidden = m_subtitlesHidden;
+    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_playbin));
+    while (gst_iterator_foreach(it, update, &hidden) == GST_ITERATOR_RESYNC)
+        gst_iterator_resync(it);
+    gst_iterator_free(it);
+}
+
+void QGstreamerPlayerSession::resetStreamSelection()
+{
+    m_streamIds.clear();
+    m_selectedStreamIds.clear();
+    m_requestedStreamIds.clear();
+    setSubtitlesHidden(false);
+    m_streamSelectionPending = false;
+}
+#endif
 
 int QGstreamerPlayerSession::volume() const
 {
@@ -1239,6 +1341,20 @@ bool QGstreamerPlayerSession::processBusMessage(const QGstreamerMessage &message
                 QMetaObject::invokeMethod(this, "getStreamsInfo", Qt::QueuedConnection);
             }
         } else if (GST_MESSAGE_TYPE(gm) == GST_MESSAGE_STREAMS_SELECTED) {
+            m_selectedStreamIds.clear();
+            const guint count = gst_message_streams_selected_get_size(gm);
+            for (guint i = 0; i < count; ++i) {
+                GstStream *stream = gst_message_streams_selected_get_stream(gm, i);
+                if (stream) {
+                    m_selectedStreamIds.insert(gst_stream_get_stream_id(stream));
+                    gst_object_unref(stream);
+                }
+            }
+            m_streamSelectionPending = false;
+            if (m_subtitlesHidden)
+                updateSubtitleOverlays();   // the overlay may be a new one
+            selectRequestedStreams();
+            QMetaObject::invokeMethod(this, "activeStreamsChanged", Qt::QueuedConnection);
             QMetaObject::invokeMethod(this, "streamsChanged", Qt::QueuedConnection);
             QMetaObject::invokeMethod(this, "getStreamsInfo", Qt::QueuedConnection);
         }
@@ -1532,6 +1648,7 @@ void QGstreamerPlayerSession::getStreamsInfo()
     bool haveVideo = false;
     m_streamProperties.clear();
     m_streamTypes.clear();
+    m_streamIds.clear();
     m_playbin2StreamOffset.clear();
 
 #if GST_CHECK_VERSION(1,0,0)
@@ -1565,6 +1682,7 @@ void QGstreamerPlayerSession::getStreamsInfo()
             }
 
             m_streamTypes.append(streamType);
+            m_streamIds.append(gst_stream_get_stream_id(stream));
 
             QMap<QString, QVariant> streamProperties;
             const GstTagList *tags = gst_stream_get_tags(stream);

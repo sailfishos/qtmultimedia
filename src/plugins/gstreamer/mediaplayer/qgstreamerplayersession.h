@@ -36,6 +36,7 @@
 
 #include <QObject>
 #include <QtCore/qmutex.h>
+#include <QtCore/qset.h>
 #include <QtCore/qsize.h>
 #include <QtNetwork/qnetworkrequest.h>
 #include "qgstreamerplayercontrol.h"
@@ -152,6 +153,7 @@ signals:
     void playbackFinished();
     void tagsChanged();
     void streamsChanged();
+    void activeStreamsChanged();
     void seekableChanged(bool);
     void error(int error, const QString &errorString);
     void invalidMedia();
@@ -194,6 +196,13 @@ private:
     void flushVideoProbes();
     void resumeVideoProbes();
 
+#if GST_CHECK_VERSION(1,0,0)
+    void selectRequestedStreams();
+    void resetStreamSelection();
+    void setSubtitlesHidden(bool hidden);
+    void updateSubtitleOverlays();
+#endif
+
     static void playlistTypeFindFunction(GstTypeFind *find, gpointer userData);
 
     QNetworkRequest m_request;
@@ -229,6 +238,11 @@ private:
     QList<QMediaStreamsControl::StreamType> m_streamTypes;
     QMap<QMediaStreamsControl::StreamType, int> m_playbin2StreamOffset;
     GstStreamCollection *m_streamCollection;
+    QList<QByteArray> m_streamIds;
+    QSet<QByteArray> m_selectedStreamIds;
+    QMap<QMediaStreamsControl::StreamType, QByteArray> m_requestedStreamIds;
+    bool m_streamSelectionPending;
+    bool m_subtitlesHidden;
 
     QGstreamerVideoProbeControl *m_videoProbe;
     QGstreamerAudioProbeControl *m_audioProbe;
